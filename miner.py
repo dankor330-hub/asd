@@ -1,33 +1,35 @@
 #!/usr/bin/env python3
 """
-HASH Token GPU Miner for Vast.ai
-=================================
-Майнер для https://hash256.org — keccak256 PoW на Ethereum mainnet.
+HASH Token GPU Miner v2
+========================
+https://hash256.org — keccak256 PoW на Ethereum mainnet.
 
 Пазл (из whitepaper):
   challenge = keccak256(chainId ‖ contract ‖ miner ‖ epoch)
   valid iff keccak256(challenge ‖ nonce) < currentDifficulty
 
-Использование:
-  1. Отредактируй config.py (приватный ключ, RPC)
-  2. python miner.py
+Верифицированные функции контракта (через cast 4byte):
+  mine(uint256 nonce)        — 0x4d474898
+  currentDifficulty()        — 0x5c062d6c
+  totalMiningMinted()        — 0x3271e471
+  miningState()              — 0xf06d67bb
+  epochBlocksLeft()          — 0x89db6bb3
+  EPOCH_BLOCKS()             — 0x74c259c6
+  ERA_MINTS()                — 0xbda7172e
+  MAX_MINTS_PER_BLOCK()      — 0xe2da2b4f
 """
 
 import os
 import sys
 import time
 import json
-import signal
-import struct
 import logging
 import argparse
 import subprocess
 from pathlib import Path
-from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from web3 import Web3
 from eth_account import Account
-from eth_abi import encode as abi_encode
 
 # ─── Config ──────────────────────────────────────────────────────────────────
 
@@ -53,16 +55,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("hash-miner")
 
-# ─── ABI (минимальный — дополни после верификации контракта на Etherscan) ────
-#
-# ВАЖНО: Точные имена функций могут отличаться.
-# Проверь ABI на Etherscan после верификации контракта.
-# Ниже — предполагаемый ABI на основе whitepaper.
-#
-# Если контракт ещё не верифицирован, используй:
-#   cast abi-decode / cast 4byte-decode
-# или декомпилируй через dedaub.com / heimdall
-#
+# ─── ABI (верифицированный через cast 4byte) ─────────────────────────────────
 
 MINER_ABI = json.loads("""[
     {
@@ -80,25 +73,102 @@ MINER_ABI = json.loads("""[
         "outputs": [{"name": "", "type": "uint256"}]
     },
     {
-        "name": "currentEpoch",
+        "name": "totalMiningMinted",
         "type": "function",
         "stateMutability": "view",
         "inputs": [],
         "outputs": [{"name": "", "type": "uint256"}]
     },
     {
-        "name": "totalMints",
+        "name": "miningState",
         "type": "function",
         "stateMutability": "view",
         "inputs": [],
         "outputs": [{"name": "", "type": "uint256"}]
     },
     {
-        "name": "miningOpen",
+        "name": "epochBlocksLeft",
         "type": "function",
         "stateMutability": "view",
         "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "EPOCH_BLOCKS",
+        "type": "function",
+        "stateMutability": "pure",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "ERA_MINTS",
+        "type": "function",
+        "stateMutability": "pure",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "MAX_MINTS_PER_BLOCK",
+        "type": "function",
+        "stateMutability": "pure",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "MINING_SUPPLY",
+        "type": "function",
+        "stateMutability": "pure",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "TOTAL_SUPPLY",
+        "type": "function",
+        "stateMutability": "pure",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "usedProofs",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"name": "", "type": "bytes32"}],
         "outputs": [{"name": "", "type": "bool"}]
+    },
+    {
+        "name": "lastAdjustmentMint",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "lastAdjustmentBlock",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "balanceOf",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [{"name": "", "type": "address"}],
+        "outputs": [{"name": "", "type": "uint256"}]
+    },
+    {
+        "name": "symbol",
+        "type": "function",
+        "stateMutability": "view",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "string"}]
+    },
+    {
+        "name": "decimals",
+        "type": "function",
+        "stateMutability": "pure",
+        "inputs": [],
+        "outputs": [{"name": "", "type": "uint8"}]
     }
 ]""")
 
@@ -115,28 +185,39 @@ contract = w3.eth.contract(
 log.info(f"Miner address : {MINER_ADDRESS}")
 log.info(f"Contract      : {CONTRACT_ADDRESS}")
 log.info(f"Chain ID      : {CHAIN_ID}")
-log.info(f"RPC           : {RPC_URL}")
+log.info(f"RPC           : {RPC_URL[:50]}...")
 log.info(f"GPU mode      : {'ON' if USE_GPU else 'OFF (CPU fallback)'}")
 
 
-# ─── Challenge computation ───────────────────────────────────────────────────
+# ─── Challenge & epoch computation ───────────────────────────────────────────
+
+def get_current_epoch(block_number: int, epoch_blocks: int = 100) -> int:
+    """Эпоха = block_number / EPOCH_BLOCKS."""
+    return block_number // epoch_blocks
+
 
 def compute_challenge(chain_id: int, contract_addr: str, miner_addr: str, epoch: int) -> bytes:
     """
     challenge = keccak256(chainId ‖ contract ‖ miner ‖ epoch)
-    
-    Паковка: abi.encodePacked(uint256, address, address, uint256)
-    = 32 bytes + 20 bytes + 20 bytes + 32 bytes = 104 bytes
-    
-    ВНИМАНИЕ: Точный формат паковки может отличаться!
-    Проверь исходник контракта. Возможные варианты:
-      - abi.encodePacked (без паддинга)
-      - abi.encode (с паддингом до 32 байт)
+    Вариант 1: abi.encodePacked — 32 + 20 + 20 + 32 = 104 bytes
     """
     packed = (
         chain_id.to_bytes(32, "big")
-        + bytes.fromhex(contract_addr[2:].lower())   # 20 bytes
-        + bytes.fromhex(miner_addr[2:].lower())       # 20 bytes
+        + bytes.fromhex(contract_addr[2:].lower())
+        + bytes.fromhex(miner_addr[2:].lower())
+        + epoch.to_bytes(32, "big")
+    )
+    return Web3.keccak(packed)
+
+
+def compute_challenge_v2(chain_id: int, contract_addr: str, miner_addr: str, epoch: int) -> bytes:
+    """
+    Вариант 2: abi.encode — все по 32 байта = 128 bytes
+    """
+    packed = (
+        chain_id.to_bytes(32, "big")
+        + bytes(12) + bytes.fromhex(contract_addr[2:].lower())
+        + bytes(12) + bytes.fromhex(miner_addr[2:].lower())
         + epoch.to_bytes(32, "big")
     )
     return Web3.keccak(packed)
@@ -145,9 +226,6 @@ def compute_challenge(chain_id: int, contract_addr: str, miner_addr: str, epoch:
 # ─── CPU fallback miner ─────────────────────────────────────────────────────
 
 def cpu_mine(challenge: bytes, difficulty: int, start_nonce: int, count: int) -> int | None:
-    """Перебор nonce на CPU (медленный fallback)."""
-    from Crypto.Hash import keccak as pycryptodome_keccak
-
     for i in range(count):
         nonce = start_nonce + i
         preimage = challenge + nonce.to_bytes(32, "big")
@@ -157,62 +235,48 @@ def cpu_mine(challenge: bytes, difficulty: int, start_nonce: int, count: int) ->
     return None
 
 
-# ─── GPU miner (вызов CUDA бинарника) ───────────────────────────────────────
+# ─── GPU miner ───────────────────────────────────────────────────────────────
 
 CUDA_BINARY = Path(__file__).parent / "keccak_miner"
 
 def gpu_mine(challenge: bytes, difficulty: int, start_nonce: int) -> int | None:
-    """
-    Вызывает скомпилированный CUDA-бинарник keccak_miner.
-    Аргументы: challenge_hex difficulty_hex start_nonce gpu_threads gpu_blocks
-    Stdout: найденный nonce (или "NOTFOUND")
-    """
     if not CUDA_BINARY.exists():
-        log.error(f"CUDA binary not found at {CUDA_BINARY}")
-        log.error("Compile: nvcc -O3 -o keccak_miner keccak_miner.cu")
+        log.error(f"CUDA binary not found: {CUDA_BINARY}")
+        log.error("Compile: nvcc -O3 -arch=sm_86 -o keccak_miner keccak_miner.cu")
         sys.exit(1)
-
-    challenge_hex = challenge.hex()
-    difficulty_hex = hex(difficulty)
 
     cmd = [
         str(CUDA_BINARY),
-        challenge_hex,
-        difficulty_hex,
+        challenge.hex(),
+        hex(difficulty),
         str(start_nonce),
         str(GPU_THREADS),
         str(GPU_BLOCKS),
     ]
 
-    log.debug(f"GPU cmd: {' '.join(cmd)}")
-
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=300
-        )
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
         output = result.stdout.strip()
 
+        if result.returncode != 0 and result.stderr.strip():
+            log.warning(f"GPU stderr: {result.stderr.strip()[:200]}")
+
         if output and output != "NOTFOUND":
-            nonce = int(output)
-            log.info(f"GPU found nonce: {nonce}")
-            return nonce
-        else:
-            return None
+            return int(output)
+        return None
 
     except subprocess.TimeoutExpired:
         log.warning("GPU solver timed out")
         return None
     except Exception as e:
-        log.error(f"GPU solver error: {e}")
+        log.error(f"GPU error: {e}")
         return None
 
 
 # ─── Transaction submission ──────────────────────────────────────────────────
 
 def submit_solution(nonce: int) -> str | None:
-    """Отправляет mine(nonce) транзакцию в контракт."""
     try:
-        # Получаем текущие параметры газа
         base_fee = w3.eth.get_block("latest")["baseFeePerGas"]
         priority_fee = Web3.to_wei(MAX_PRIORITY_FEE_GWEI, "gwei")
         max_fee = base_fee * 2 + priority_fee
@@ -224,19 +288,21 @@ def submit_solution(nonce: int) -> str | None:
             "maxFeePerGas": max_fee,
             "maxPriorityFeePerGas": priority_fee,
             "chainId": CHAIN_ID,
+            "type": 2,
         })
 
         signed = account.sign_transaction(tx)
         tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
         log.info(f"TX sent: {tx_hash.hex()}")
 
-        # Ждём подтверждения
         receipt = w3.eth.wait_for_transaction_receipt(tx_hash, timeout=120)
+        gas_cost = receipt["gasUsed"] * receipt["effectiveGasPrice"] / 1e18
+
         if receipt["status"] == 1:
-            log.info(f"✅ MINED! Block: {receipt['blockNumber']}, Gas: {receipt['gasUsed']}")
+            log.info(f"✅ MINED! Block {receipt['blockNumber']} | Gas: {gas_cost:.6f} ETH")
             return tx_hash.hex()
         else:
-            log.warning(f"❌ TX reverted. Block: {receipt['blockNumber']}")
+            log.warning(f"❌ Reverted in block {receipt['blockNumber']} | Gas lost: {gas_cost:.6f} ETH")
             return None
 
     except Exception as e:
@@ -244,124 +310,145 @@ def submit_solution(nonce: int) -> str | None:
         return None
 
 
-# ─── Read contract state ─────────────────────────────────────────────────────
+# ─── Contract state ──────────────────────────────────────────────────────────
 
-def get_state() -> dict:
-    """Читает текущее состояние контракта."""
+def get_state() -> dict | None:
     try:
+        block = w3.eth.get_block("latest")
+        block_number = block["number"]
         difficulty = contract.functions.currentDifficulty().call()
-        epoch = contract.functions.currentEpoch().call()
-        total_mints = contract.functions.totalMints().call()
-
-        # Проверяем, открыт ли майнинг
-        try:
-            mining_open = contract.functions.miningOpen().call()
-        except Exception:
-            mining_open = True  # Если функции нет — предполагаем открыт
+        total_minted = contract.functions.totalMiningMinted().call()
+        mining_state = contract.functions.miningState().call()
+        epoch_blocks_left = contract.functions.epochBlocksLeft().call()
+        epoch_blocks = contract.functions.EPOCH_BLOCKS().call()
+        epoch = get_current_epoch(block_number, epoch_blocks)
 
         return {
+            "block_number": block_number,
             "difficulty": difficulty,
+            "total_minted": total_minted,
+            "total_minted_hash": total_minted / 1e18,
+            "mining_state": mining_state,
             "epoch": epoch,
-            "total_mints": total_mints,
-            "mining_open": mining_open,
+            "epoch_blocks": epoch_blocks,
+            "epoch_blocks_left": epoch_blocks_left,
         }
     except Exception as e:
-        log.error(f"Failed to read contract state: {e}")
+        log.error(f"State read failed: {e}")
         return None
 
 
 # ─── Main loop ───────────────────────────────────────────────────────────────
 
 def main():
-    parser = argparse.ArgumentParser(description="HASH Token GPU Miner")
+    parser = argparse.ArgumentParser(description="HASH Token GPU Miner v2")
     parser.add_argument("--cpu", action="store_true", help="Force CPU mining")
     parser.add_argument("--dry-run", action="store_true", help="Find nonce but don't submit TX")
-    parser.add_argument("--batch", type=int, default=2**28, help="Nonces per GPU batch")
+    parser.add_argument("--batch", type=int, default=None, help="Nonces per batch")
+    parser.add_argument("--v2-challenge", action="store_true",
+                        help="Use abi.encode for challenge (try if v1 solutions get reverted)")
     args = parser.parse_args()
 
     use_gpu = USE_GPU and not args.cpu
+    challenge_fn = compute_challenge_v2 if args.v2_challenge else compute_challenge
+
+    if args.batch:
+        batch_size = args.batch
+    elif use_gpu:
+        batch_size = GPU_THREADS * GPU_BLOCKS * 1024
+    else:
+        batch_size = 5_000_000
 
     log.info("=" * 60)
-    log.info("  HASH Token Miner — https://hash256.org")
+    log.info("  HASH Token Miner v2 — https://hash256.org")
     log.info("=" * 60)
 
-    nonce_offset = int.from_bytes(os.urandom(8), "big")  # random start
-    total_found = 0
+    # Баланс
+    try:
+        hash_bal = contract.functions.balanceOf(MINER_ADDRESS).call() / 1e18
+        eth_bal = w3.eth.get_balance(MINER_ADDRESS) / 1e18
+        log.info(f"HASH balance  : {hash_bal:.2f}")
+        log.info(f"ETH balance   : {eth_bal:.6f}")
+    except Exception:
+        pass
+
+    nonce_offset = int.from_bytes(os.urandom(8), "big")
     total_hashes = 0
+    solutions_found = 0
+    last_epoch = -1
+    start_time = time.time()
 
     while True:
-        # 1. Читаем состояние контракта
         state = get_state()
         if state is None:
-            log.warning("Can't read state, retrying in 10s...")
             time.sleep(10)
             continue
 
-        if not state["mining_open"]:
-            log.info("⏳ Mining not open yet. Waiting...")
+        # miningState = 0 → active (судя по тому что 1.4M уже намайнено)
+        if state["mining_state"] != 0:
+            log.info(f"⏳ miningState = {state['mining_state']}, waiting...")
             time.sleep(30)
             continue
 
         difficulty = state["difficulty"]
         epoch = state["epoch"]
-        era = state["total_mints"] // 100_000
-        reward = 100 / (2 ** era)
 
-        log.info(f"Epoch: {epoch} | Difficulty: {hex(difficulty)[:20]}... | "
-                 f"Mints: {state['total_mints']} | Era: {era} | Reward: {reward} HASH")
+        if epoch != last_epoch:
+            log.info(
+                f"━━━ Epoch {epoch} | Block {state['block_number']} | "
+                f"Difficulty {hex(difficulty)[:24]}... | "
+                f"Minted: {state['total_minted_hash']:,.0f} HASH | "
+                f"Blocks left: {state['epoch_blocks_left']}"
+            )
+            last_epoch = epoch
 
-        # 2. Вычисляем challenge
-        challenge = compute_challenge(CHAIN_ID, CONTRACT_ADDRESS, MINER_ADDRESS, epoch)
-        log.info(f"Challenge: {challenge.hex()[:32]}...")
+        challenge = challenge_fn(CHAIN_ID, CONTRACT_ADDRESS, MINER_ADDRESS, epoch)
 
-        # 3. Ищем nonce
-        start_time = time.time()
+        t0 = time.time()
         found_nonce = None
 
         if use_gpu:
             found_nonce = gpu_mine(challenge, difficulty, nonce_offset)
-            nonce_offset += args.batch
-            total_hashes += args.batch
+            nonce_offset += batch_size
+            total_hashes += batch_size
         else:
-            # CPU: перебираем пачками по 1M
-            batch_size = 1_000_000
-            for batch_start in range(0, args.batch, batch_size):
-                found_nonce = cpu_mine(
-                    challenge, difficulty, nonce_offset + batch_start, batch_size
-                )
-                total_hashes += batch_size
+            cpu_batch = 1_000_000
+            for bs in range(0, batch_size, cpu_batch):
+                found_nonce = cpu_mine(challenge, difficulty, nonce_offset + bs, cpu_batch)
+                total_hashes += cpu_batch
                 if found_nonce is not None:
                     break
+            nonce_offset += batch_size
 
-            nonce_offset += args.batch
-
-        elapsed = time.time() - start_time
-        rate = total_hashes / max(elapsed, 0.001)
+        elapsed = time.time() - t0
 
         if found_nonce is not None:
-            log.info(f"🎯 Found valid nonce: {found_nonce} ({elapsed:.1f}s, {rate:.0f} H/s)")
-
-            # Верифицируем локально
+            # Verify
             preimage = challenge + found_nonce.to_bytes(32, "big")
             h = Web3.keccak(preimage)
-            h_int = int.from_bytes(h, "big")
+            if int.from_bytes(h, "big") < difficulty:
+                solutions_found += 1
+                log.info(f"🎯 Nonce {found_nonce} valid! ({elapsed:.1f}s) [#{solutions_found}]")
 
-            if h_int < difficulty:
-                log.info(f"✓ Local verification passed: {h.hex()[:32]}...")
+                # Проверяем что эпоха не сменилась
+                fresh = get_state()
+                if fresh and fresh["epoch"] != epoch:
+                    log.warning("Epoch changed, solution stale. Skipping.")
+                    continue
 
                 if not args.dry_run:
-                    tx = submit_solution(found_nonce)
-                    if tx:
-                        total_found += 1
-                        log.info(f"Total mined: {total_found} | {total_found * reward} HASH")
+                    submit_solution(found_nonce)
                 else:
-                    log.info("[DRY RUN] Skipping TX submission")
+                    log.info("[DRY RUN] Not submitting")
             else:
-                log.warning(f"✗ Local verification FAILED — stale epoch?")
+                log.warning("Verification failed (hash >= difficulty)")
         else:
-            log.info(f"No nonce found in batch ({elapsed:.1f}s, ~{rate/1e6:.1f} MH/s). Continuing...")
+            # Периодически показываем хешрейт
+            total_elapsed = time.time() - start_time
+            rate = total_hashes / max(total_elapsed, 1)
+            if total_hashes % (batch_size * 5) < batch_size:
+                log.info(f"📊 {total_hashes/1e9:.2f}G hashes | {rate/1e6:.1f} MH/s | {solutions_found} found")
 
-        # Небольшая пауза чтобы не спамить RPC
         time.sleep(CHECK_INTERVAL_SEC)
 
 
@@ -369,5 +456,5 @@ if __name__ == "__main__":
     try:
         main()
     except KeyboardInterrupt:
-        log.info("\nShutting down...")
+        log.info("\nStopped.")
         sys.exit(0)
